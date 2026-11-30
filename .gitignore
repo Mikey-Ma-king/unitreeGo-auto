@@ -2,3 +2,17 @@ record/
 .vscode/settings.json
 __pycache__/
 *.pyc
+build/
+install/
+log/
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+compile_commands.json
+*.o
+*.obj
+*.a
+*.so
+*.dylib
+*.dll
+*.exe
