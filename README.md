@@ -21,7 +21,7 @@
 
 两个 `.sh` 脚本的启动流程基本相同，只有最后执行的路线入口不同：
 
-1. `set -euo pipefail` 令未处理的命令错误、未定义变量或管道错误导致脚本退出。
+1. `set -eo pipefail` 令未处理的命令错误或管道错误导致脚本退出。脚本不启用 `set -u`，因为 ROS Foxy 的环境脚本会读取未初始化的 `AMENT_TRACE_SETUP_FILES`。
 2. 查找并 source ROS 2 环境。默认发行版是 Foxy；若使用其他发行版，可在启动前设置 `ROS_DISTRO`。
 3. 加载 Unitree ROS 2 工作空间。优先使用仓库内 `cyclonedds_ws/install/setup.bash`，其次使用 `$HOME/cyclonedds_ws/install/setup.bash`；两处都不存在就报错退出。
 4. 若仓库中有 `.env/bin/activate`，则激活该 Python 虚拟环境。
@@ -49,6 +49,36 @@ run_dp_s_route.sh -> tools/udp_controller_client.py + dp_s_route.py
 ```
 
 不要同时运行这两个启动脚本，也不要同时运行其他会向 `/api/sport/request` 发送运动指令的控制程序。多个控制源并发时，命令会互相覆盖或冲突。
+
+### 1.1.1 首次运行：构建 ROS 消息并安装 Python 依赖
+
+启动脚本会加载 ROS 和 Unitree 工作空间，但不会替你构建 `unitree_api`、`unitree_go` 消息包，也不会安装 Python 依赖。首次运行前，在 Ubuntu 的仓库目录执行：
+
+```bash
+cd ~/unitree_ros2
+source /opt/ros/foxy/setup.bash
+cd cyclonedds_ws
+colcon build --packages-select unitree_api unitree_go
+source install/setup.bash
+cd ..
+python -m pip install --user -r requirements.txt
+```
+
+`.env` 虚拟环境**不是必需的**。没有 `.env` 时，启动脚本会使用当前 `python`；有 `.env/bin/activate` 时则会自动激活它。无虚拟环境时，安装依赖的 `python` 必须与启动日志中显示的 `Python executable` 相同。若使用虚拟环境，建议创建时允许访问 ROS 系统包：
+
+```bash
+python3 -m venv --system-site-packages .env
+source .env/bin/activate
+python -m pip install -r requirements.txt
+```
+
+构建并安装依赖后，可在已 source ROS 与 Unitree 工作空间的终端中验证：
+
+```bash
+python -c 'import numpy, onnxruntime, pyrealsense2, rclpy; from unitree_api.msg import Request; from unitree_go.msg import LowState, SportModeState, WirelessController; print("Python dependencies and Unitree ROS messages imported successfully.")'
+```
+
+`unitree_api` 和 `unitree_go` 是由 ROS 工作空间生成的消息模块，不是可用 `pip install` 安装的包。若出现 `ModuleNotFoundError: unitree_api`，请检查是否成功构建消息包并在当前终端 source `cyclonedds_ws/install/setup.bash`。
 
 ### 1.2 Python 路线程序做什么
 
@@ -271,11 +301,46 @@ ROS_DISTRO=humble ./run_dp_s_route.sh
 |---|---|
 | 启动时报 ROS setup 不存在 | 检查 `/opt/ros/<发行版>/setup.bash`，必要时设置正确的 `ROS_DISTRO`。 |
 | 报 Unitree workspace 未构建 | 按项目 README 编译 `cyclonedds_ws`，确认 `install/setup.bash` 在仓库或 `$HOME/cyclonedds_ws` 下。 |
+| `No module named onnxruntime` 或 `pyrealsense2` | 按首次运行说明安装 [`requirements.txt`](./requirements.txt)；确认安装所用的 Python 与启动日志中的 `Python executable` 相同。 |
+| `No module named unitree_api` 或 `unitree_go` | 在加载 ROS Foxy 后构建 `unitree_api`、`unitree_go`，并 source `cyclonedds_ws/install/setup.bash`；这两个模块不是 pip 包。 |
 | 找不到 ONNX 模型 | 确认 `diffphysics_inference/nav_large_v_20d_smooth_lag.onnx` 存在，安装环境含 `onnxruntime`。 |
-| 相机启动失败/无深度帧 | 检查 RealSense USB、权限、其他进程是否占用设备及 640×360 深度流支持情况。 |
+| `No RealSense device was discovered` / `RealSense devices: none` | `pyrealsense2` 已安装但系统未发现相机。检查 RealSense 是否连接到运行脚本的 Ubuntu 主机、USB 线/端口和设备权限；虚拟机需配置 USB 透传。可用 `rs-enumerate-devices` 检查。启动前检查失败时不会启动路线节点，不要绕过检查。 |
+| 相机启动失败/无深度帧 | 检查 RealSense USB、权限、是否被其他进程占用，以及相机是否支持 640×360 深度流。 |
 | 按 L2 后提示非 balanceStand | 先用有效遥控器流程使狗进入平衡站立，再确认 `/lf/sportmodestate` 模式值为 1。 |
 | 状态超时后路线停止 | 检查机器人网络、CycloneDDS 配置网卡名及 `/lf/sportmodestate`、`/lf/lowstate` 是否在持续发布。 |
 | 导航能运行但路线偏离/不避障 | 先停止并排查位姿坐标系、IMU 朝向、相机视野和模型输入；不要提高速度来掩盖问题。 |
+
+### 查看 RealSense 画面并分层排查
+
+`RealSense devices: none` 表示启动脚本调用 `pyrealsense2` 查询时没有发现设备；此时还没有启动路线节点或访问相机画面。先不要重复启动路线，也不要绕过这项检查。
+
+1. 先退出路线程序（如果正在运行），并确认相机 USB 线连接到**运行脚本的 Ubuntu 主机**。如果 Ubuntu 在虚拟机或容器中，还需要将 USB 设备透传进去。优先尝试可传数据的 USB 3 线、主机上的另一个 USB 3 端口，并暂时去掉 USB 集线器。
+2. 在该 Ubuntu 桌面终端检查 USB 枚举和连接速度：
+
+   ```bash
+   lsusb
+   lsusb -t
+   ```
+
+   如果 `lsusb` 中没有 Intel RealSense/相机设备，优先检查数据线、接口、供电以及虚拟机 USB 透传；`lsusb -t` 可用来确认实际连接速度。若系统能看到相机但 `rs-enumerate-devices` 看不到，继续检查 librealsense 工具安装和设备权限。
+
+3. 用 RealSense Viewer 直接查看视野：
+
+   ```bash
+   realsense-viewer
+   ```
+
+   在 Viewer 中启用 **Color** 和/或 **Depth** 流即可检查画面、遮挡和深度图。若提示找不到命令，需要在这台 Ubuntu 主机安装与系统匹配的 librealsense Viewer/工具。Viewer 正在使用相机时，不要同时启动路线；看完后关闭 Viewer。
+
+4. 关闭 Viewer 后，在启动日志显示的同一个 Python 环境中检查 SDK 是否能枚举设备：
+
+   ```bash
+   /usr/bin/python -c 'import pyrealsense2 as rs; devices=rs.context().query_devices(); print("\n".join(f"{d.get_info(rs.camera_info.name)} SN={d.get_info(rs.camera_info.serial_number)}" for d in devices) or "No device")'
+   ```
+
+   这里的 `/usr/bin/python` 对应示例日志中的 `Python executable: /usr/bin/python`；如果你的日志显示其他路径，请替换成日志中的路径。`lsusb` 能看到相机但这里仍是 `No device` 时，检查当前用户的设备访问权限，并确认没有其他程序占用相机；若 Viewer 能看到、Python 看不到，重点检查两者是否在同一主机、同一用户和匹配的 librealsense/Python 环境下运行。
+
+`rs-enumerate-devices` 也可用于命令行枚举设备。确认系统和 Python 都能发现相机后，再关闭 Viewer 并重新运行路线启动脚本。
 
 ## 6. 相关实现
 

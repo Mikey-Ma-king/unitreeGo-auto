@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-set -euo pipefail
+set -eo pipefail
 
 ROOT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 ROUTE_NAME="s_route"
@@ -17,6 +17,18 @@ warn() {
 fail() {
     printf '[%s] [ERROR] %s\n' "$(date '+%Y-%m-%d %H:%M:%S%z')" "$*" >&2
     exit 1
+}
+
+
+source_setup() {
+    set +u
+    if source "$1"; then
+        set -u
+    else
+        local status=$?
+        set -u
+        return "$status"
+    fi
 }
 
 log "Starting ${ROUTE_NAME} route launcher"
