@@ -16,3 +16,7 @@ compile_commands.json
 *.dylib
 *.dll
 *.exe
+/.env/bin/python
+/.env/bin/python3
+/.env/lib64
+/.env/pyvenv.cfg
