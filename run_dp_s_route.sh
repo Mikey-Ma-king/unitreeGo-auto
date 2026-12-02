@@ -81,7 +81,7 @@ else
     warn "CYCLONEDDS_URI is not set; DDS will use its default interface selection."
 fi
 
-for required_command in python ros2 timeout grep; do
+for required_command in python ros2 timeout grep ip; do
     command -v "$required_command" >/dev/null 2>&1 \
         || fail "Required command '${required_command}' was not found on PATH."
 done
@@ -93,19 +93,37 @@ MODEL_PATH="$ROOT_DIR/diffphysics_inference/nav_large_v_20d_smooth_lag.onnx"
 ROUTE_CONFIG="$ROOT_DIR/route_configs/s_route.json"
 for required_file in \
     "$ROOT_DIR/tools/udp_controller_client.py" \
+    "$ROOT_DIR/tools/udp_controller_server.py" \
     "$ROOT_DIR/dp_s_route.py" \
     "$ROOT_DIR/dp_route_navigation.py" \
     "$ROOT_DIR/sport_client.py" \
-    "$ROUTE_CONFIG" \
-    "$MODEL_PATH"; do
+    "$ROUTE_CONFIG"; do
     [[ -s "$required_file" ]] || fail "Required file is missing or empty: ${required_file}"
     log "Found required file: ${required_file#$ROOT_DIR/}"
 done
 
-log "Checking Python imports required by ROS, the camera, and ONNX inference..."
-if ! python -c 'import numpy, onnxruntime, pyrealsense2, rclpy; from unitree_api.msg import Request; from unitree_go.msg import LowState, SportModeState, WirelessController; print("Python dependencies and Unitree ROS messages imported successfully.")'; then
+log "Checking Python imports required for route configuration..."
+if ! python -c 'import numpy, rclpy; from unitree_api.msg import Request; from unitree_go.msg import LowState, SportModeState, WirelessController; print("Python dependencies and Unitree ROS messages imported successfully.")'; then
     fail "Python dependency check failed. Verify the active interpreter, ROS environment, and installed packages."
 fi
+
+log "Validating route configuration and command-line overrides before starting the controller..."
+if ! python "$ROOT_DIR/dp_s_route.py" --check-config "$@"; then
+    fail "S-route configuration is invalid. No controller was started."
+fi
+for arg in "$@"; do
+    if [[ "$arg" == "--check-config" ]]; then
+        log "Route configuration validated; check-only requested. No controller was started."
+        exit 0
+    fi
+done
+
+[[ -s "$MODEL_PATH" ]] || fail "Required model file is missing or empty: ${MODEL_PATH}"
+log "Checking Python imports required by the camera and ONNX inference..."
+if ! python -c 'import onnxruntime, pyrealsense2; print("Camera and ONNX dependencies imported successfully.")'; then
+    fail "Camera/ONNX dependency check failed. Verify the active interpreter and installed packages."
+fi
+
 log "Checking RealSense device discovery..."
 if ! python -c 'import pyrealsense2 as rs; devices=rs.context().query_devices(); print("RealSense devices: " + (", ".join(d.get_info(rs.camera_info.name) for d in devices) if len(devices) else "none")); raise SystemExit(0 if len(devices) else 1)'; then
     fail "No RealSense device was discovered. Check the camera USB connection, permissions, and whether another process is using it."
@@ -116,11 +134,6 @@ if ! ROUTE_MODEL_PATH="$MODEL_PATH" python -c 'import os, numpy as np, onnxrunti
     fail "ONNX model load or smoke inference failed. Check the model file, ONNX Runtime installation, and execution provider."
 fi
 
-log "Validating route configuration and command-line overrides before starting the controller..."
-if ! python "$ROOT_DIR/dp_s_route.py" --check-config "$@"; then
-    fail "S-route configuration is invalid. No controller was started."
-fi
-
 DISCOVERY_TIMEOUT="${ROUTE_TOPIC_DISCOVERY_TIMEOUT:-20}"
 [[ "$DISCOVERY_TIMEOUT" =~ ^[0-9]+$ ]] \
     || fail "ROUTE_TOPIC_DISCOVERY_TIMEOUT must be a positive integer (seconds)."
@@ -128,7 +141,7 @@ DISCOVERY_TIMEOUT="${ROUTE_TOPIC_DISCOVERY_TIMEOUT:-20}"
     || fail "ROUTE_TOPIC_DISCOVERY_TIMEOUT must be greater than zero."
 log "Waiting up to ${DISCOVERY_TIMEOUT}s for robot state topics to appear in the ROS graph..."
 deadline=$((SECONDS + DISCOVERY_TIMEOUT))
-missing_topics="/lf/lowstate /lf/sportmodestate"
+missing_topics="/lf/lowstate /lf/sportmodestate /wirelesscontroller"
 while (( SECONDS < deadline )); do
     topic_output="$(timeout 4s ros2 topic list 2>&1)" || {
         warn "Could not query the ROS topic graph yet: ${topic_output//$'\n'/; }"
@@ -136,24 +149,23 @@ while (( SECONDS < deadline )); do
         continue
     }
     missing_topics=""
-    for required_topic in /lf/lowstate /lf/sportmodestate; do
+    for required_topic in /lf/lowstate /lf/sportmodestate /wirelesscontroller; do
         if ! grep -Fxq "$required_topic" <<<"$topic_output"; then
             missing_topics="${missing_topics} ${required_topic}"
         fi
     done
     if [[ -z "$missing_topics" ]]; then
-        log "Robot state topics discovered: /lf/lowstate and /lf/sportmodestate"
+        log "Robot state and controller topics discovered."
         break
     fi
-    warn "Still waiting for robot state topics:${missing_topics}. Check robot power, network, DDS interface, and ROS domain."
+    warn "Still waiting for ROS topics:${missing_topics}. Check robot power, remote-controller topic, network, DDS interface, and ROS domain."
     sleep 1
 done
 [[ -z "$missing_topics" ]] \
-    || fail "Robot state topics were not discovered within ${DISCOVERY_TIMEOUT}s. No controller was started."
+    || fail "Required robot/controller topics were not discovered within ${DISCOVERY_TIMEOUT}s. No controller was started."
 
-log "Starting UDP remote-controller bridge. Its initialization sends one StandDown request."
-python tools/udp_controller_client.py &
-UDP_CLIENT_PID=$!
+UDP_CLIENT_PID=""
+UDP_SERVER_PID=""
 cleanup_started=0
 cleanup() {
     local exit_status=$?
@@ -162,21 +174,42 @@ cleanup() {
     fi
     cleanup_started=1
     trap - EXIT INT TERM
-    log "Stopping UDP controller bridge..."
-    kill "$UDP_CLIENT_PID" 2>/dev/null || true
-    wait "$UDP_CLIENT_PID" 2>/dev/null || true
+    if [[ -n "$UDP_SERVER_PID" ]]; then
+        log "Stopping UDP controller sender..."
+        kill "$UDP_SERVER_PID" 2>/dev/null || true
+        wait "$UDP_SERVER_PID" 2>/dev/null || true
+    fi
+    if [[ -n "$UDP_CLIENT_PID" ]]; then
+        log "Stopping UDP controller receiver..."
+        kill "$UDP_CLIENT_PID" 2>/dev/null || true
+        wait "$UDP_CLIENT_PID" 2>/dev/null || true
+    fi
     log "Launcher cleanup finished (exit status ${exit_status})."
 }
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
+log "Starting UDP controller receiver. Its initialization sends one StandDown request."
+python tools/udp_controller_client.py &
+UDP_CLIENT_PID=$!
+
 sleep 1
 if ! kill -0 "$UDP_CLIENT_PID" 2>/dev/null; then
     wait "$UDP_CLIENT_PID" || true
-    fail "UDP controller bridge exited during startup. Check UDP port 37021 and the remote-controller network."
+    fail "UDP controller receiver exited during startup. Check UDP port 37021."
 fi
-log "UDP controller bridge is running (PID ${UDP_CLIENT_PID}); waiting for the route node."
+log "UDP controller receiver is running (PID ${UDP_CLIENT_PID})."
+
+log "Starting UDP controller sender from /wirelesscontroller..."
+python tools/udp_controller_server.py &
+UDP_SERVER_PID=$!
+sleep 1
+if ! kill -0 "$UDP_SERVER_PID" 2>/dev/null; then
+    wait "$UDP_SERVER_PID" || true
+    fail "UDP controller sender exited during startup. Check /wirelesscontroller and wlan0 broadcast configuration."
+fi
+log "UDP controller sender is running (PID ${UDP_SERVER_PID})."
 
 log "Launching Python route node: dp_s_route.py"
 if python "$ROOT_DIR/dp_s_route.py" "$@"; then

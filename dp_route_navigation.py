@@ -5,14 +5,20 @@ import time
 from pathlib import Path
 
 import numpy as np
-import onnxruntime as ort
-import pyrealsense2 as rs
 import rclpy
 from geometry_msgs.msg import Vector3
 from rclpy.node import Node
 from unitree_api.msg import Request
 from unitree_go.msg import LowState, SportModeState, WirelessController
 
+from route_control import (
+    BALANCE_STAND_MODE,
+    Keys,
+    ROUTE_POINT_SPACING,
+    is_route_mode_supported,
+    newly_pressed_keys,
+    select_route_target,
+)
 from sport_client import SportClient
 
 
@@ -21,23 +27,14 @@ TARGET_SPEED = 0.5
 MAX_FORWARD_SPEED = 0.5
 MAX_SIDE_SPEED = 0.3
 MAX_YAW_SPEED = 0.7
-LOOKAHEAD_POINTS = 3
-WAYPOINT_REACHED_DISTANCE = 0.55
 STATE_TIMEOUT = 1.0
-S_ROUTE_SPACING = 0.4
+S_ROUTE_SPACING = ROUTE_POINT_SPACING
 S_BEND_RADIUS = 1.0
 S_TURN_RADIUS = 1.0
 S_ROUTE_LENGTH = 20.0
 CIRCLE_RADIUS = 10.0
-CIRCLE_SPACING = 0.4
+CIRCLE_SPACING = ROUTE_POINT_SPACING
 CONFIG_DIR = Path(__file__).resolve().parent / "route_configs"
-
-
-class Keys:
-    R1 = 1 << 0
-    L1 = 1 << 1
-    R2 = 1 << 4
-    L2 = 1 << 5
 
 
 def quaternion_to_matrix(q):
@@ -313,16 +310,19 @@ def load_route_config(route_name, argv=None):
 
 
 class RouteNavigation(Node):
-    def __init__(self, route_name, route_config):
+    def __init__(self, route_name, route_config, inference_runtime=None):
         super().__init__(f"dp_{route_name}_navigation")
         if route_name not in ("circle", "s_route"):
             raise ValueError(f"Unsupported route: {route_name}")
         if not MODEL_PATH.is_file():
             raise FileNotFoundError(f"Navigation model not found: {MODEL_PATH}")
 
+        if inference_runtime is None:
+            import onnxruntime as inference_runtime
+
         self.route_name = route_name
         self.route_config = route_config
-        self.model = ort.InferenceSession(str(MODEL_PATH))
+        self.model = inference_runtime.InferenceSession(str(MODEL_PATH))
         self.hidden = np.zeros((1, 192), dtype=np.float32)
         self.model.run(
             None,
@@ -380,16 +380,16 @@ class RouteNavigation(Node):
         self.low_state_time = time.monotonic()
 
     def joystick_callback(self, msg):
-        keys = int(msg.keys)
-        pressed = keys & (keys ^ self.previous_keys)
-        self.previous_keys = keys
+        self.previous_keys, pressed = newly_pressed_keys(
+            msg.keys, self.previous_keys
+        )
 
         if pressed & Keys.L1:
             self.stop("L1 stop")
         elif pressed & Keys.L2:
             if self.active:
                 self.get_logger().warning("Route is already running")
-            elif self.mode == 1:
+            elif self.mode == BALANCE_STAND_MODE:
                 self.start_route()
             else:
                 self.get_logger().warning(
@@ -437,7 +437,7 @@ class RouteNavigation(Node):
             self.route = None
             return
 
-        self.route_index = 0
+        self.route_index = len(self.route) - 1
         self.hidden.fill(0)
         self.active = True
         self.get_logger().info(
@@ -453,6 +453,7 @@ class RouteNavigation(Node):
         req = Request()
         SportClient.StopMove(req)
         self.sport_pub.publish(req)
+        self.v_cmd_pub.publish(Vector3())
 
     def state_is_fresh(self):
         now = time.monotonic()
@@ -469,6 +470,8 @@ class RouteNavigation(Node):
             return
         if not self.state_is_fresh():
             self.stop("robot state timed out")
+        elif not is_route_mode_supported(self.mode):
+            self.stop(f"robot entered unsupported mode {self.mode}")
         elif self.depth_time and time.monotonic() - self.depth_time > STATE_TIMEOUT:
             self.stop("depth camera timed out")
 
@@ -479,15 +482,23 @@ class RouteNavigation(Node):
             f"robot mode: {self.mode}; battery: {self.battery_soc}%"
         )
 
-    def advance_route(self):
-        for _ in range(len(self.route)):
-            target = self.route[self.route_index]
-            if np.linalg.norm(target - self.position[:2]) >= WAYPOINT_REACHED_DISTANCE:
-                break
-            self.route_index = (self.route_index + 1) % len(self.route)
+    def advance_route(self, forward):
+        target, error = select_route_target(
+            self.route,
+            self.route_index,
+            self.position[:2],
+            forward,
+            search_entire_loop=self.route_name == "circle",
+        )
+        if target is None:
+            return None, error
 
-        lookahead_index = (self.route_index + LOOKAHEAD_POINTS) % len(self.route)
-        return self.route[lookahead_index]
+        if target.progress_offset > 2:
+            self.get_logger().warning(
+                f"Reacquired route progress by {target.progress_offset} segments"
+            )
+        self.route_index = target.segment_index
+        return target.point, None
 
     def send_move(self, vx, vy, vyaw):
         req = Request()
@@ -502,11 +513,24 @@ class RouteNavigation(Node):
         if not self.state_is_fresh():
             self.stop("robot state timed out")
             return
+        if not is_route_mode_supported(self.mode):
+            self.stop(f"robot entered unsupported mode {self.mode}")
+            return
         if depth_image.ndim != 2 or depth_image.size == 0:
             self.stop("invalid depth image")
             return
 
-        target = self.advance_route()
+        rotation = quaternion_to_matrix(self.quaternion)
+        forward = rotation[:, 0].copy()
+        forward[2] = 0
+        forward /= np.linalg.norm(forward)
+        up = np.array([0.0, 0.0, 1.0], dtype=np.float32)
+        left = np.cross(up, forward)
+        target, tracking_error = self.advance_route(forward[:2])
+        if target is None:
+            self.stop(tracking_error)
+            return
+
         world_delta = np.zeros(3, dtype=np.float32)
         world_delta[:2] = target - self.position[:2]
         distance = float(np.linalg.norm(world_delta))
@@ -515,12 +539,6 @@ class RouteNavigation(Node):
             return
         world_delta *= min(distance, TARGET_SPEED) / distance
 
-        rotation = quaternion_to_matrix(self.quaternion)
-        forward = rotation[:, 0].copy()
-        forward[2] = 0
-        forward /= np.linalg.norm(forward)
-        up = np.array([0.0, 0.0, 1.0], dtype=np.float32)
-        left = np.cross(up, forward)
         body_delta = np.array(
             [np.dot(world_delta, forward), np.dot(world_delta, left)],
             dtype=np.float32,
@@ -557,8 +575,11 @@ def run_navigation(route_name, argv=None):
         )
         return
 
+    import onnxruntime as ort
+    import pyrealsense2 as rs
+
     rclpy.init()
-    node = RouteNavigation(route_name, route_config)
+    node = RouteNavigation(route_name, route_config, ort)
     pipeline = rs.pipeline()
     config = rs.config()
     config.enable_stream(rs.stream.depth, 640, 360, rs.format.z16, 30)
